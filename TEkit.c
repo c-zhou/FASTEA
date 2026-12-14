@@ -39,6 +39,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <unistd.h>
+#include <pthread.h>
 #include <zlib.h>
 
 #include "misc.h"
@@ -168,9 +170,249 @@ static void paf_usage(FILE *fp, int status)
     fprintf(fp, "    -c           output =/X CIGAR in the cg tag\n");
     fprintf(fp, "    -g FILE      use FILE instead of genome referenced in the input\n");
     fprintf(fp, "    -l FILE      use FILE instead of library referenced in the input\n");
-    fprintf(fp, "    -P DIR       directory for the temporary genome file of a FASTA genome [.]\n");
+    fprintf(fp, "    -P DIR       directory for temporary files [.]\n");
+    fprintf(fp, "    -T INT       number of threads, with -c only [8]\n");
     fprintf(fp, "    -o FILE      output file [stdout]\n");
     exit(status);
+}
+
+typedef struct {
+    OneFile *of;
+    int64    beg, end;          //  hits [beg, end) of the file, 0-based
+    FILE    *out;
+    int      cigar, ngen, err;
+    Gdb     *G;
+    int64   *ops, opcap, nops;
+    uint8   *gbuf, *pbuf;
+    int64    gcap;
+    char    *ln;                //  the line being made
+    int64    llen, lcap;
+} PafJob;
+
+//  Lines are formatted here rather than with printf: the C library may serialise threads
+//  formatting numbers (e.g. a lock in macOS's floating-point conversion)
+
+static void ln_need(PafJob *w, int64 n)
+{
+    if (w->llen + n > w->lcap) {
+        w->lcap = 2 * (w->llen + n) + 4096;
+        w->ln   = Realloc(w->ln, w->lcap, "line");
+    }
+}
+
+static void ln_str(PafJob *w, const char *t)
+{
+    int64 n = (int64) strlen(t);
+
+    ln_need(w, n);
+    memcpy(w->ln + w->llen, t, n);
+    w->llen += n;
+}
+
+static void ln_chr(PafJob *w, char c)
+{
+    ln_need(w, 1);
+    w->ln[w->llen++] = c;
+}
+
+static void ln_int(PafJob *w, int64 v)
+{
+    char  d[24];
+    int   n;
+    int64 u;
+
+    ln_need(w, 24);
+    if (v < 0) {
+        w->ln[w->llen++] = '-';
+        u = -v;
+    } else
+        u = v;
+    n = 0;
+    do {
+        d[n++] = (char) ('0' + u % 10);
+        u /= 10;
+    } while (u > 0);
+    while (n > 0)
+        w->ln[w->llen++] = d[--n];
+}
+
+//  p / q as "%.4f" would print the double p / q (0 <= p, q > 0): the exact rational rounded,
+//  which is the same unless it lies exactly half-way, where printf itself decides
+
+static void ln_fix4(PafJob *w, int64 p, int64 q)
+{
+    char  t[64];
+    int64 n, r;
+
+    n = 20000 * p;
+    if (p < 0 || q <= 0 || (n % q == 0 && (n / q) % 2 == 1)) {
+        snprintf(t, sizeof(t), "%.4f", (double) p / q);
+        ln_str(w, t);
+        return;
+    }
+    r = (n + q) / (2 * q);
+    ln_int(w, r / 10000);
+    ln_chr(w, '.');
+    ln_chr(w, (char) ('0' + r / 1000 % 10));
+    ln_chr(w, (char) ('0' + r / 100 % 10));
+    ln_chr(w, (char) ('0' + r / 10 % 10));
+    ln_chr(w, (char) ('0' + r % 10));
+}
+
+//  =/X CIGAR: walk the M/I/D ops along the consensus (forward) and the genome (reverse
+//  complement for '-' hits)
+
+static void write_cigar(PafJob *w, int64 *a, int strand)
+{
+    int64 len, gp, lp, run, j, t, k;
+    int   op;
+    uint8 gb, lb;
+    char  rop, cop;
+
+    len = a[2] - a[1];
+    if (len + 1 > w->gcap) {
+        w->gcap = 2 * len + 1024;
+        w->gbuf = Realloc(w->gbuf, w->gcap, "genome");
+        w->pbuf = Realloc(w->pbuf, w->gcap / 4 + 8, "genome");
+    }
+    gdb_fetch(w->G, (int) a[0], a[1], a[2], w->gbuf, w->pbuf);
+    gp  = strand ? len - 1 : 0;
+    lp  = Loff[a[3]] + a[4];
+    run = 0;
+    rop = 0;
+    ln_str(w, "\tcg:Z:");
+    for (j = 0; j < w->nops; j++) {
+        op = (int) (w->ops[j] & 3);
+        t  = w->ops[j] >> 2;
+        for (k = 0; k < t; k++) {
+            if (op == 0) {
+                gb  = strand ? Comp[w->gbuf[gp]] : w->gbuf[gp];
+                lb  = Lseq[lp];
+                cop = (gb == lb && gb < 4) ? '=' : 'X';
+                gp += strand ? -1 : 1;
+                lp += 1;
+            } else if (op == 1) {
+                cop = 'I';
+                gp += strand ? -1 : 1;
+            } else {
+                cop = 'D';
+                lp += 1;
+            }
+            if (cop != rop && run > 0) {
+                ln_int(w, run);
+                ln_chr(w, rop);
+                run = 0;
+            }
+            rop  = cop;
+            run += 1;
+        }
+    }
+    if (run > 0) {
+        ln_int(w, run);
+        ln_chr(w, rop);
+    }
+}
+
+static void *paf_worker(void *arg)
+{
+    PafJob  *w = (PafJob *) arg;
+    OneFile *of = w->of;
+    int64    a[6], i, j, score, mat, mis, ins, del, cover, gapo, cols;
+    int      k, strand;
+
+    if (w->beg > 0 && !oneGoto(of, 'A', w->beg + 1)) {
+        fprintf(stderr, "[E::%s] cannot go to hit %lld\n", __func__, (long long) w->beg + 1);
+        w->err = 1;
+        return NULL;
+    }
+    if (w->beg > 0 && !oneReadLine(of))
+        return NULL;
+    for (i = w->beg; i < w->end && of->lineType == 'A'; i++) {
+        for (k = 0; k < 6; k++)
+            a[k] = oneInt(of, k);
+        if (a[0] >= w->ngen)            //  decoy windows come last: done
+            break;
+        strand = 0;
+        score = mat = mis = ins = del = cover = 0;
+        w->nops = 0;
+        while (oneReadLine(of) && of->lineType != 'A') {
+            switch (of->lineType) {
+            case 'R':
+                strand = 1;
+                break;
+            case 'X':
+                score = oneInt(of, 0);
+                break;
+            case 'N':
+                mat = oneInt(of, 0);
+                mis = oneInt(of, 1);
+                ins = oneInt(of, 2);
+                del = oneInt(of, 3);
+                break;
+            case 'G':
+                w->nops = oneLen(of);
+                if (w->nops > w->opcap) {
+                    w->opcap = 2 * w->nops + 256;
+                    w->ops   = Realloc(w->ops, sizeof(int64) * w->opcap, "ops");
+                }
+                memcpy(w->ops, oneIntList(of), sizeof(int64) * w->nops);
+                break;
+            case 'W':
+                cover = oneInt(of, 0);
+                break;
+            default:
+                break;
+            }
+        }
+        gapo = 0;
+        for (j = 0; j < w->nops; j++)
+            if ((w->ops[j] & 3) != 0)
+                gapo += 1;
+        cols = mat + mis + ins + del;
+        w->llen = 0;
+        ln_str(w, Gn[a[0]].name);
+        ln_chr(w, '\t');
+        ln_int(w, Gn[a[0]].len);
+        ln_chr(w, '\t');
+        ln_int(w, a[1]);
+        ln_chr(w, '\t');
+        ln_int(w, a[2]);
+        ln_str(w, strand ? "\t-\t" : "\t+\t");
+        ln_str(w, Ln[a[3]].name);
+        ln_chr(w, '\t');
+        ln_int(w, Ln[a[3]].len);
+        ln_chr(w, '\t');
+        ln_int(w, a[4]);
+        ln_chr(w, '\t');
+        ln_int(w, a[5]);
+        ln_chr(w, '\t');
+        ln_int(w, mat);
+        ln_chr(w, '\t');
+        ln_int(w, cols);
+        ln_str(w, "\t255\tAS:i:");
+        ln_int(w, score);
+        ln_str(w, "\tid:f:");
+        ln_fix4(w, mat, cols);
+        ln_str(w, "\tde:f:");
+        ln_fix4(w, mis + gapo, mat + mis + gapo);
+        ln_str(w, "\tcv:i:");
+        ln_int(w, cover);
+        ln_str(w, "\tmm:i:");
+        ln_int(w, mis);
+        ln_str(w, "\tni:i:");
+        ln_int(w, ins);
+        ln_str(w, "\tnd:i:");
+        ln_int(w, del);
+        if (w->cigar)
+            write_cigar(w, a, strand);
+        ln_chr(w, '\n');
+        fwrite(w->ln, 1, w->llen, w->out);
+    }
+    if (ferror(w->out)) {
+        fprintf(stderr, "[E::%s] write error\n", __func__);
+        w->err = 1;
+    }
+    return NULL;
 }
 
 static int tk_paf(int argc, char *argv[])
@@ -180,23 +422,25 @@ static int tk_paf(int argc, char *argv[])
     OneSchema *schema;
     FILE      *out;
     Gdb        G;
-    char      *gpath, *lpath, *opath, *tmp, *cg;
-    int        c, cigar, last, have, strand, op, k, ngen;
-    int64      a[6], score, mat, mis, ins, del, cover, nops, gapo, cols, j, gp, lp, len;
-    int64     *ops, opcap, gcap, cgcap, cgn, run, t;
-    uint8     *gbuf, *pbuf, gb, lb;
-    char       rop, cop;
+    PafJob    *job;
+    pthread_t *thr;
+    char      *gpath, *lpath, *opath, *tmp, *path, buf[1 << 16];
+    int        c, cigar, last, k, ngen, nthreads, err, fd;
+    int64      nhit;
+    size_t     n;
 
-    cigar = 0;
+    cigar    = 0;
+    nthreads = 8;
     gpath = lpath = opath = NULL;
     tmp = ".";
-    while ((c = ketopt(&o, argc, argv, 1, "hcg:l:o:P:", NULL)) >= 0) {
+    while ((c = ketopt(&o, argc, argv, 1, "hcg:l:o:P:T:", NULL)) >= 0) {
         if (c == 'h') paf_usage(stdout, 0);
-        else if (c == 'c') cigar = 1;
-        else if (c == 'g') gpath = o.arg;
-        else if (c == 'l') lpath = o.arg;
-        else if (c == 'o') opath = o.arg;
-        else if (c == 'P') tmp   = o.arg;
+        else if (c == 'c') cigar    = 1;
+        else if (c == 'g') gpath    = o.arg;
+        else if (c == 'l') lpath    = o.arg;
+        else if (c == 'o') opath    = o.arg;
+        else if (c == 'P') tmp      = o.arg;
+        else if (c == 'T') nthreads = atoi(o.arg);
         else {
             fprintf(stderr, "[E::%s] unknown option or missing argument\n", __func__);
             return 1;
@@ -204,12 +448,16 @@ static int tk_paf(int argc, char *argv[])
     }
     if (argc - o.ind != 1)
         paf_usage(stderr, 1);
+    if (nthreads < 1)
+        nthreads = 1;
+    if (!cigar)                         //  without -c writing dominates: one thread
+        nthreads = 1;
 
     schema = oneSchemaCreateFromText(
         "1 3 def 1 0\n.\nP 3 tea\nO K 4 3 INT 3 INT 3 INT 3 INT\nO S 1 6 STRING\nD L 1 3 INT\n"
         "O Q 1 6 STRING\nO A 6 3 INT 3 INT 3 INT 3 INT 3 INT 3 INT\nD R 0\nD X 1 3 INT\n"
         "D N 4 3 INT 3 INT 3 INT 3 INT\nD G 1 8 INT_LIST\nD W 1 3 INT\n");
-    of = (schema == NULL) ? NULL : oneFileOpenRead(argv[o.ind], schema, "tea", 1);
+    of = (schema == NULL) ? NULL : oneFileOpenRead(argv[o.ind], schema, "tea", nthreads);
     if (of == NULL) {
         fprintf(stderr, "[E::%s] cannot read %s as a .1tea file\n", __func__, argv[o.ind]);
         return 1;
@@ -238,182 +486,104 @@ static int tk_paf(int argc, char *argv[])
     Code['G'] = Code['g'] = 2;
     Code['T'] = Code['t'] = 3;
 
+    //  names and lengths, up to the first hit
+
     NG = NL = GCap = LCap = 0;
     Gn = Ln = NULL;
-    last  = 0;                          //  object type the next L line belongs to
-    have  = 0;                          //  an A object is pending
-    ops   = NULL;
-    opcap = nops = 0;
-    gbuf  = pbuf = NULL;
-    gcap  = 0;
-    cg    = NULL;
-    cgcap = 0;
-    strand = 0;
-    score = mat = mis = ins = del = cover = 0;
-    memset(a, 0, sizeof(a));
-    memset(&G, 0, sizeof(G));
-
-#define FLUSH_HIT                                                                                       \
-    if (have) {                                                                                         \
-        gapo = 0;                                                                                       \
-        for (j = 0; j < nops; j++)                                                                      \
-            if ((ops[j] & 3) != 0)                                                                      \
-                gapo += 1;                                                                              \
-        cols = mat + mis + ins + del;                                                                   \
-        fprintf(out, "%s\t%lld\t%lld\t%lld\t%c\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t255"                  \
-                     "\tAS:i:%lld\tid:f:%.4f\tde:f:%.4f\tcv:i:%lld\tmm:i:%lld\tni:i:%lld\tnd:i:%lld",   \
-                Gn[a[0]].name, (long long) Gn[a[0]].len, (long long) a[1], (long long) a[2],            \
-                strand ? '-' : '+', Ln[a[3]].name, (long long) Ln[a[3]].len, (long long) a[4],          \
-                (long long) a[5], (long long) mat, (long long) cols, (long long) score,                 \
-                (double) mat / cols, (double) (mis + gapo) / (mat + mis + gapo), (long long) cover,     \
-                (long long) mis, (long long) ins, (long long) del);                                     \
-        if (cigar)                                                                                      \
-            write_cigar();                                                                              \
-        fputc('\n', out);                                                                               \
-        have = 0;                                                                                       \
-    }
-
-    //  =/X CIGAR: walk the M/I/D ops along the consensus (forward) and the genome (reverse
-    //  complement for '-' hits)
-
-#define write_cigar()                                                                                   \
-    do {                                                                                                \
-        len = a[2] - a[1];                                                                              \
-        if (len + 1 > gcap) {                                                                           \
-            gcap = 2 * len + 1024;                                                                      \
-            gbuf = Realloc(gbuf, gcap, "genome");                                                       \
-            pbuf = Realloc(pbuf, gcap / 4 + 8, "genome");                                               \
-        }                                                                                               \
-        gdb_fetch(&G, (int) a[0], a[1], a[2], gbuf, pbuf);                                              \
-        gp  = strand ? len - 1 : 0;                                                                     \
-        lp  = Loff[a[3]] + a[4];                                                                        \
-        cgn = 0;                                                                                        \
-        rop = 0;                                                                                        \
-        run = 0;                                                                                        \
-        for (j = 0; j < nops; j++) {                                                                    \
-            op = (int) (ops[j] & 3);                                                                    \
-            t  = ops[j] >> 2;                                                                           \
-            for (k = 0; k < t; k++) {                                                                   \
-                if (op == 0) {                                                                          \
-                    gb  = strand ? Comp[gbuf[gp]] : gbuf[gp];                                           \
-                    lb  = Lseq[lp];                                                                     \
-                    cop = (gb == lb && gb < 4) ? '=' : 'X';                                             \
-                    gp += strand ? -1 : 1;                                                              \
-                    lp += 1;                                                                            \
-                } else if (op == 1) {                                                                   \
-                    cop = 'I';                                                                          \
-                    gp += strand ? -1 : 1;                                                              \
-                } else {                                                                                \
-                    cop = 'D';                                                                          \
-                    lp += 1;                                                                            \
-                }                                                                                       \
-                if (cop != rop && run > 0) {                                                            \
-                    if (cgcap - cgn < 32) {                                                             \
-                        cgcap = 2 * cgcap + 4096;                                                       \
-                        cg    = Realloc(cg, cgcap, "cigar");                                            \
-                    }                                                                                   \
-                    cgn += sprintf(cg + cgn, "%lld%c", (long long) run, rop);                           \
-                    run  = 0;                                                                           \
-                }                                                                                       \
-                rop  = cop;                                                                             \
-                run += 1;                                                                               \
-            }                                                                                           \
-        }                                                                                               \
-        if (cgcap - cgn < 32) {                                                                         \
-            cgcap = 2 * cgcap + 4096;                                                                   \
-            cg    = Realloc(cg, cgcap, "cigar");                                                        \
-        }                                                                                               \
-        if (run > 0)                                                                                    \
-            cgn += sprintf(cg + cgn, "%lld%c", (long long) run, rop);                                   \
-        cg[cgn] = 0;                                                                                    \
-        fprintf(out, "\tcg:Z:%s", cg);                                                                  \
-    } while (0)
-
-    ngen = -1;
-    while (oneReadLine(of)) {
-        switch (of->lineType) {
-        case 'S':
-            FLUSH_HIT
+    last = 0;
+    while (oneReadLine(of) && of->lineType != 'A') {
+        if (of->lineType == 'S') {
             add_name(&Gn, &NG, &GCap, oneString(of), oneLen(of));
             last = 'S';
-            break;
-        case 'Q':
-            FLUSH_HIT
+        } else if (of->lineType == 'Q') {
             add_name(&Ln, &NL, &LCap, oneString(of), oneLen(of));
             last = 'Q';
-            break;
-        case 'L':
+        } else if (of->lineType == 'L') {
             if (last == 'S')
                 Gn[NG - 1].len = oneInt(of, 0);
             else if (last == 'Q')
                 Ln[NL - 1].len = oneInt(of, 0);
-            break;
-        case 'A':
-            FLUSH_HIT
-            if (ngen < 0)                       //  genome sequences: those before the decoy windows
-                for (ngen = 0; ngen < NG && strncmp(Gn[ngen].name, "decoy:", 6) != 0; ngen++)
-                    ;
-            if (oneInt(of, 0) >= ngen)          //  decoy windows come last: done
-                goto done;
-            if (cigar && G.scf == NULL) {          //  first hit: load the sequences
-                k = (int) strlen(gpath);
-                if (k > 5 && strcmp(gpath + k - 5, ".1gdb") == 0)
-                    c = gdb_open(&G, gpath);
-                else {
-                    c = gdb_from_fasta(&G, gpath, tmp);
-                }
-                if (c != 0 || read_library(lpath) != 0)
-                    return 1;
-                if (G.nscaff != ngen) {
-                    fprintf(stderr, "[E::%s] %s has %d sequences, the .1tea %d\n", __func__, gpath, G.nscaff, ngen);
-                    return 1;
-                }
-            }
-            for (k = 0; k < 6; k++)
-                a[k] = oneInt(of, k);
-            strand = 0;
-            nops   = 0;
-            have   = 1;
-            last   = 'A';
-            break;
-        case 'R':
-            strand = 1;
-            break;
-        case 'X':
-            score = oneInt(of, 0);
-            break;
-        case 'N':
-            mat = oneInt(of, 0);
-            mis = oneInt(of, 1);
-            ins = oneInt(of, 2);
-            del = oneInt(of, 3);
-            break;
-        case 'G':
-            nops = oneLen(of);
-            if (nops > opcap) {
-                opcap = 2 * nops + 256;
-                ops   = Realloc(ops, sizeof(int64) * opcap, "ops");
-            }
-            memcpy(ops, oneIntList(of), sizeof(int64) * nops);
-            break;
-        case 'W':
-            cover = oneInt(of, 0);
-            break;
-        default:
-            break;
         }
     }
-done:
-    FLUSH_HIT
+    for (ngen = 0; ngen < NG && strncmp(Gn[ngen].name, "decoy:", 6) != 0; ngen++)
+        ;
+    nhit = (of->info['A'] != NULL) ? of->info['A']->given.count : 0;
+    if (!of->isBinary || nhit < nthreads)
+        nthreads = 1;
+
+    memset(&G, 0, sizeof(G));
+    if (cigar && of->lineType == 'A') { //  the sequences
+        k = (int) strlen(gpath);
+        if (k > 5 && strcmp(gpath + k - 5, ".1gdb") == 0)
+            c = gdb_open(&G, gpath);
+        else
+            c = gdb_from_fasta(&G, gpath, tmp);
+        if (c != 0 || read_library(lpath) != 0)
+            return 1;
+        if (G.nscaff != ngen) {
+            fprintf(stderr, "[E::%s] %s has %d sequences, the .1tea %d\n", __func__, gpath, G.nscaff, ngen);
+            return 1;
+        }
+    }
+
+    job  = Calloc(nthreads, sizeof(PafJob), "threads");
+    thr  = Malloc(sizeof(pthread_t) * nthreads, "threads");
+    path = Malloc(strlen(tmp) + 64, "path");
+    for (k = 0; k < nthreads; k++) {
+        job[k].of    = of + k;
+        job[k].beg   = (nthreads == 1) ? 0 : nhit * k / nthreads;
+        job[k].end   = (nthreads == 1) ? INT64_MAX : nhit * (k + 1) / nthreads;
+        job[k].cigar = cigar;
+        job[k].ngen  = ngen;
+        job[k].G     = &G;
+        job[k].out   = out;
+        if (k > 0) {
+            sprintf(path, "%s/.TEkit.%d.%d.paf", tmp, (int) getpid(), k);
+            if ((fd = mkstemp(strcat(path, "XXXXXX"))) < 0 || (job[k].out = fdopen(fd, "w+")) == NULL) {
+                fprintf(stderr, "[E::%s] cannot open a temporary file in %s\n", __func__, tmp);
+                return 1;
+            }
+            unlink(path);
+        }
+    }
+    if (of->lineType == 'A') {
+        for (k = 1; k < nthreads; k++)
+            pthread_create(thr + k, NULL, paf_worker, job + k);
+        paf_worker(job);
+        for (k = 1; k < nthreads; k++)
+            pthread_join(thr[k], NULL);
+    }
+    err = 0;
+    for (k = 0; k < nthreads; k++) {
+        err |= job[k].err;
+        if (k > 0) {
+            rewind(job[k].out);
+            while ((n = fread(buf, 1, sizeof(buf), job[k].out)) > 0)
+                if (fwrite(buf, 1, n, out) != n) {
+                    err = 1;
+                    break;
+                }
+            fclose(job[k].out);
+        }
+        free(job[k].ops);
+        free(job[k].gbuf);
+        free(job[k].pbuf);
+        free(job[k].ln);
+    }
     oneFileClose(of);
     oneSchemaDestroy(schema);
     if (G.scf != NULL)
         gdb_close(&G);
     if (out != stdout)
-        fclose(out);
+        err |= (fclose(out) != 0);
     else
-        fflush(out);
-    return 0;
+        err |= (fflush(out) != 0);
+    if (err)
+        fprintf(stderr, "[E::%s] failed to write the PAF\n", __func__);
+    free(job);
+    free(thr);
+    free(path);
+    return err;
 }
 
 typedef struct {

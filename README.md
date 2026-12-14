@@ -78,7 +78,8 @@ consensus (library order) and consensus start.
 TEaln reports every local alignment it finds, overlapping ones included; deciding which hit owns a
 base and which pieces form one copy is TEano's job (see Annotation).
 
-`TEkit paf` converts a `.1tea` file to PAF, with `-c` for CIGAR, but leaves the decoy alignments out.
+`TEkit paf` converts a `.1tea` file to PAF, with `-c` for CIGAR (rebuilt from the sequences, on `-T`
+threads), but leaves the decoy alignments out.
 
     TEkit paf -c hits.1tea > hits.paf
 
@@ -123,7 +124,7 @@ not below the lowest hit score (TEaln's `-e`, 30).
 
 Auxiliary tools, as subcommands (`TEkit <command> -h` for the options of each):
 
-    TEkit paf [-c] hits.1tea > hits.paf                                 # .1tea to PAF (above)
+    TEkit paf [-c] [-T 8] hits.1tea > hits.paf                          # .1tea to PAF
     TEkit bed [-E] [-r] [-n both] [-c|-C classes] annotation > out.bed  # .out or GFF3 to BED
     TEkit mask [-X] [-k] [-l 60] genome.fa[.gz] regions.bed > masked.fa # genome masking
 
