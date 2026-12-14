@@ -1,21 +1,24 @@
 # FasTEA: fast TE annotation
 
 Fast annotation of transposable elements against a library of TE consensus sequences. FasTEA
-has three programs: TEaln aligns the genome to the library (`.1tea`), TEano annotates the hits in
+has three programs: TEaln aligns the genome to the library, TEano annotates the hits in
 RepeatMasker style, and TEkit holds auxiliary tools. FasTEA annotates library TEs only: tandem
 repeats, microsatellites and low-complexity regions are left to a separate tool.
 
-## Build
+## Installation
 
+You need to have a C compiler, GNU make and zlib development files installed.
+
+    git clone https://github.com/c-zhou/FASTEA.git
+    cd FASTEA
     make            # builds TEaln, TEano, TEkit
     make install    # copies them to ~/bin
 
-Needs zlib.
 
 ## Quick start
 
-    TEaln -T8 -o genome.1tea genome.fa.gz library.fa                      # alignment
-    TEano -o ann genome.1tea                                              # annotation
+    TEaln -T8 -o hits.1tea genome.fa.gz library.fa                        # alignment
+    TEano -o ann hits.1tea                                                # annotation
     TEkit bed ann.out | TEkit mask -o genome.masked.fa genome.fa.gz -     # masking
 
 ## TEaln for alignment
@@ -77,7 +80,7 @@ base and which pieces form one copy is TEano's job (see Annotation).
 
 `TEkit paf` converts a `.1tea` file to PAF, with `-c` for CIGAR, but leaves the decoy alignments out.
 
-    TEkit paf -c genome.1tea > hits.paf
+    TEkit paf -c hits.1tea > hits.paf
 
 ## TEano for annotation
 
