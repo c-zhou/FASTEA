@@ -42,8 +42,6 @@
 #include "gdb.h"
 #include "ONElib.h"
 
-#define TEALN_VERSION "0.2"
-
 /*  Built-in spaced seeds (weight 13, span 19), nested: -n N uses the first N.  Each was chosen
       as the best of 500 random patterns given the ones before it, for the chance that seed runs
       cover >= 24 bp of 80-150 bp alignments at 75-80% identity.                               */

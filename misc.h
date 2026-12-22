@@ -34,6 +34,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define TEALN_VERSION "0.2"
+#define TEANO_VERSION "0.2"
+#define TEKIT_VERSION "0.2"
+
 typedef int64_t  int64;
 typedef uint64_t uint64;
 typedef int32_t  int32;

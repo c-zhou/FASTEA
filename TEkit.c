@@ -48,8 +48,6 @@
 #include "ONElib.h"
 #include "ketopt.h"
 
-#define TEKIT_VERSION "0.1"
-
 typedef struct {
     char  *name;
     int64  len;

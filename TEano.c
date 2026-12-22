@@ -40,8 +40,6 @@
 #include "ONElib.h"
 #include "ketopt.h"
 
-#define TEANO_VERSION "0.2"
-
 static int    MIN_SCORE = 40;       //  -s: min score of a TE fragment
 static double MASKLEVEL = 0.80;     //  -m: drop a hit with this fraction already claimed
 static int    MIN_FRAG  = 10;       //  a TE fragment is at least this long
